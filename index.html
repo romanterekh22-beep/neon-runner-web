@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+  <meta name="theme-color" content="#08101e">
+  <title>Neon Rail Run</title>
+  <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #08101e; }
+    body { touch-action: none; user-select: none; -webkit-user-select: none; }
+    #game { display: block; width: 100%; height: 100%; }
+    .hud { position: fixed; z-index: 2; inset: max(12px, env(safe-area-inset-top)) 12px auto; display:flex; justify-content:space-between; align-items:flex-start; pointer-events:none; }
+    .pill { min-width: 94px; padding: 9px 13px; border: 1px solid #42e5d288; border-radius: 15px; color: #fff; background: #08101ed9; box-shadow: 0 0 18px #16cbb033; backdrop-filter: blur(8px); font-weight: 800; text-align:center; text-shadow: 0 1px 7px #000; }
+    .pill small { display:block; margin-bottom:2px; color:#a3b4cb; font-size:10px; letter-spacing:.12em; text-transform:uppercase; }
+    .coins { display:flex; gap:7px; align-items:center; }
+    .coin-icon { position:relative; display:inline-block; flex:0 0 auto; width:27px; height:27px; border:1px solid #fff5ae; border-radius:50%; background:radial-gradient(circle at 32% 27%,#fff9c9 0 8%,#ffe982 10%,#e99d28 62%,#9f4a14 100%); box-shadow:0 0 12px #ffca4d66,inset 0 0 0 3px #fff2a866; }
+    .coin-icon::after { content:""; position:absolute; inset:6px; border:1px solid #fff5aeaa; border-radius:50%; }
+    .overlay { position:fixed; z-index:3; inset:0; display:grid; place-items:center; padding:22px; background:linear-gradient(180deg,#08101e44,#08101eb8); }
+    .panel { width:min(100%,360px); padding:25px 22px 22px; border:1px solid #53efdd66; border-radius:25px; background:linear-gradient(155deg,#13243bed,#09111eef); box-shadow:0 0 44px #07d7c32c, inset 0 1px #ffffff18; text-align:center; }
+    .logo { color:#f4ffff; font-size:clamp(30px,9vw,43px); font-weight:1000; line-height:.95; letter-spacing:-.055em; text-shadow:0 0 18px #20ead1; }
+    .sub { margin:12px auto 19px; max-width:270px; color:#b4c8dd; font-size:14px; line-height:1.45; }
+    .balance { display:flex; justify-content:center; align-items:center; gap:9px; margin:14px 0 19px; color:#fff; font-size:21px; font-weight:900; }
+    .balance .coin-icon { width:34px; height:34px; }
+    .balance .coin-icon::after { inset:7px; }
+    button { min-height:54px; width:100%; border:0; border-radius:16px; color:#05211f; background:linear-gradient(100deg,#45f5cf,#81ff71); box-shadow:0 8px 24px #38edb63d; font-family:inherit; font-size:17px; font-weight:900; line-height:1; cursor:pointer; touch-action:manipulation; }
+    button:disabled { color:#82949f; background:#283744; box-shadow:none; cursor:not-allowed; }
+    .hint { margin-top:13px; color:#8297ad; font-size:12px; }
+    .hidden { display:none; }
+    @media (min-aspect-ratio: 1/1) { .panel { width: min(390px, 54vh); } }
+  </style>
+</head>
+<body>
+  <canvas id="game" aria-label="Бег по трём дорожкам"></canvas>
+  <div class="hud" aria-live="polite">
+    <div class="pill"><small>Дистанция</small><span id="score">0 м</span></div>
+    <div class="pill coins"><span class="coin-icon" aria-hidden="true"></span><span id="balanceHud">1 000</span></div>
+  </div>
+  <div id="overlay" class="overlay">
+    <section class="panel">
+      <div class="logo" id="title">NEON<br>RAIL RUN</div>
+      <p class="sub" id="message">Уворачивайся от поездов и собирай монеты. Ключей и других предметов нет.</p>
+      <div class="balance"><span class="coin-icon" aria-hidden="true"></span><span><span id="balance">1 000</span> монет</span></div>
+      <button id="start">НАЧАТЬ</button>
+      <div class="hint" id="hint">Свайп: влево / вправо — дорожка, вверх — прыжок, вниз — подкат</div>
+    </section>
+  </div>
+  <script>
+  (() => {
+    'use strict';
+    const tg = window.Telegram?.WebApp;
+    if (tg) { tg.ready(); tg.expand(); try { tg.setHeaderColor('#08101e'); tg.setBackgroundColor('#08101e'); } catch {} }
+
+    const canvas = document.querySelector('#game');
+    const ctx = canvas.getContext('2d');
+    const $ = (id) => document.getElementById(id);
+    const overlay = $('overlay'), button = $('start');
+    const STORAGE = 'neonRailRun.coins.v1';
+    let coins = Number(localStorage.getItem(STORAGE));
+    if (!Number.isFinite(coins) || coins < 0) coins = 1000;
+    let state = 'menu', lane = 1, actionUntil = 0, actionKind = '', distance = 0, runCoins = 0;
+    let speed = 0.31, spawnIn = .75, last = 0, elapsed = 0, entities = [], shake = 0;
+    let width = 0, height = 0, dpr = 1;
+    const lanes = [-1, 0, 1];
+    const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+    const fmt = (n) => Math.floor(n).toLocaleString('ru-RU');
+
+    function resize() {
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      width = canvas.clientWidth; height = canvas.clientHeight;
+      canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+    new ResizeObserver(resize).observe(canvas); resize();
+    function updateBalance() {
+      $('balance').textContent = fmt(coins); $('balanceHud').textContent = fmt(coins);
+      localStorage.setItem(STORAGE, String(coins));
+      button.disabled = false;
+      button.textContent = 'НАЧАТЬ';
+    }
+    updateBalance();
+
+    function startRun() {
+      if (state === 'running') return;
+      lane = 1; actionUntil = 0; actionKind = ''; distance = 0; runCoins = 0;
+      speed = .31; spawnIn = .7; elapsed = 0; entities = []; shake = 0;
+      state = 'running'; overlay.classList.add('hidden'); last = performance.now();
+    }
+    function finishRun() {
+      if (state !== 'running') return;
+      state = 'over'; coins += runCoins; updateBalance(); shake = 13;
+      $('title').innerHTML = 'ЗАБЕГ<br>ОКОНЧЕН';
+      $('message').textContent = `Дистанция: ${Math.floor(distance)} м. Собрано монет: ${runCoins}.`;
+      $('hint').textContent = 'Управление: ← → ↑ ↓ или свайпы';
+      overlay.classList.remove('hidden');
+    }
+    button.addEventListener('click', startRun);
+
+    function move(dir) {
+      if (state !== 'running') return;
+      if (dir === 'left') lane = Math.max(0, lane - 1);
+      if (dir === 'right') lane = Math.min(2, lane + 1);
+      if (dir === 'up') { actionKind='jump'; actionUntil = performance.now() + 620; }
+      if (dir === 'down') { actionKind='slide'; actionUntil = performance.now() + 780; }
+    }
+    window.addEventListener('keydown', (e) => {
+      const keys = { ArrowLeft:'left', a:'left', A:'left', ArrowRight:'right', d:'right', D:'right', ArrowUp:'up', w:'up', W:'up', ArrowDown:'down', s:'down', S:'down', ' ':'up' };
+      if (keys[e.key]) { e.preventDefault(); move(keys[e.key]); }
+    }, {passive:false});
+    let touch = null;
+    canvas.addEventListener('pointerdown', (e) => { touch = {x:e.clientX,y:e.clientY,t:performance.now()}; });
+    canvas.addEventListener('pointerup', (e) => {
+      if (!touch) return;
+      const dx=e.clientX-touch.x, dy=e.clientY-touch.y; touch=null;
+      if (Math.max(Math.abs(dx),Math.abs(dy)) < 24) return;
+      move(Math.abs(dx)>Math.abs(dy) ? (dx<0?'left':'right') : (dy<0?'up':'down'));
+    });
+
+    function project(z, l) {
+      const horizon = height * .27, bottom = height * 1.06;
+      const p = clamp(z, 0, 1.16), y = horizon + (bottom-horizon)*p;
+      const spread = width * (.035 + p*.29);
+      return { x: width*.5 + lanes[l]*spread, y, scale: .22 + p*1.1, spread, p };
+    }
+    function addPattern() {
+      const l = Math.floor(Math.random()*3);
+      const kind = Math.random() < .58 ? 'block' : (Math.random()<.5?'barrier':'overhead');
+      entities.push({ type:'hazard', kind, lane:l, z:0 });
+      if (Math.random() < .92) {
+        const coinLane = Math.floor(Math.random()*3);
+        for (let i=0;i<4;i++) entities.push({type:'coin',lane:coinLane,z:-.16-i*.14});
+      }
+    }
+    function roundRect(x,y,w,h,r,fill,stroke) {
+      ctx.beginPath(); ctx.roundRect(x,y,w,h,r); if(fill){ctx.fillStyle=fill;ctx.fill();} if(stroke){ctx.strokeStyle=stroke;ctx.stroke();}
+    }
+    function drawWorld(dt) {
+      const sky=ctx.createLinearGradient(0,0,0,height); sky.addColorStop(0,'#09152a'); sky.addColorStop(.5,'#132544'); sky.addColorStop(1,'#070c17');
+      ctx.fillStyle=sky; ctx.fillRect(0,0,width,height);
+      // Distant neon skyline
+      const horizon=height*.27;
+      for(let i=0;i<15;i++) {
+        const bw=width/13, x=(i*bw-width*.06);
+        const bh=(.09+((i*37)%9)/100)*height;
+        const facade=ctx.createLinearGradient(x,horizon-bh,x+bw*.78,horizon);
+        facade.addColorStop(0,i%2?'#1b3150':'#203b5d'); facade.addColorStop(.65,'#101d33'); facade.addColorStop(1,'#080f20');
+        ctx.fillStyle=facade; ctx.fillRect(x,horizon-bh,bw*.78,bh);
+        ctx.fillStyle='#080e1b88'; ctx.fillRect(x+bw*.68,horizon-bh,bw*.1,bh);
+        for(let wy=horizon-bh+8;wy<horizon-5;wy+=14) for(let wx=x+6;wx<x+bw*.65;wx+=11) {
+          const lit=((Math.floor(wx+wy)+i*7)%5)!==0;
+          ctx.fillStyle=lit?(i%3?'#5ef4d078':'#ffce6970'):'#070d19'; ctx.fillRect(wx,wy,4,6);
+          ctx.fillStyle='#ffffff18'; ctx.fillRect(wx,wy,4,1);
+        }
+        ctx.fillStyle='#4ae9d955'; ctx.fillRect(x,horizon-bh,bw*.78,2);
+      }
+      const ground=ctx.createLinearGradient(0,horizon,0,height); ground.addColorStop(0,'#18283a'); ground.addColorStop(.45,'#101a29'); ground.addColorStop(1,'#080d16');
+      ctx.fillStyle=ground; ctx.beginPath(); ctx.moveTo(width*.36,horizon); ctx.lineTo(width*.64,horizon); ctx.lineTo(width*1.15,height); ctx.lineTo(-width*.15,height); ctx.closePath(); ctx.fill();
+      ctx.save(); ctx.beginPath(); ctx.moveTo(width*.36,horizon); ctx.lineTo(width*.64,horizon); ctx.lineTo(width*1.15,height); ctx.lineTo(-width*.15,height); ctx.closePath(); ctx.clip();
+      for(let i=0;i<22;i++){const yy=horizon+i*height*.042;ctx.strokeStyle=i%2?'#8ca4b20d':'#58efdb12';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(0,yy);ctx.lineTo(width,yy);ctx.stroke();}
+      ctx.restore();
+      // Rails and sleepers converge to the horizon
+      const pulse=state==='running'?elapsed*speed*2.5:performance.now()*.0004;
+      for(let l=0;l<3;l++) {
+        const top=width*.5+(l-1)*width*.035, bottom=width*.5+(l-1)*width*.32;
+        ctx.strokeStyle='#050b14'; ctx.lineWidth=width*.018; ctx.beginPath(); ctx.moveTo(top-width*.012,horizon); ctx.lineTo(bottom-width*.045,height); ctx.moveTo(top+width*.012,horizon); ctx.lineTo(bottom+width*.045,height); ctx.stroke();
+        ctx.strokeStyle='#a7c6d4aa'; ctx.lineWidth=width*.006; ctx.beginPath(); ctx.moveTo(top-width*.012,horizon); ctx.lineTo(bottom-width*.045,height); ctx.moveTo(top+width*.012,horizon); ctx.lineTo(bottom+width*.045,height); ctx.stroke();
+        ctx.strokeStyle='#efffff66'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(top-width*.014,horizon); ctx.lineTo(bottom-width*.051,height); ctx.stroke();
+        ctx.strokeStyle='#43e9cf33'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(top-width*.018,horizon); ctx.lineTo(bottom-width*.065,height); ctx.moveTo(top+width*.018,horizon); ctx.lineTo(bottom+width*.065,height); ctx.stroke();
+      }
+      ctx.strokeStyle='#758d9a55';
+      for(let k=0;k<18;k++) {
+        let p=((k/18 + pulse)%1); const y=horizon+(height*1.03-horizon)*p;
+        if(p<.035) continue;
+        const spread=width*(.035+p*.29); ctx.lineWidth=1+p*2.5;
+        ctx.globalAlpha=Math.min(1,(p-.035)*9);
+        ctx.beginPath(); ctx.moveTo(width*.5-spread,y); ctx.lineTo(width*.5+spread,y); ctx.stroke();
+      }
+      ctx.globalAlpha=1; ctx.fillStyle='#28e8cc'; ctx.globalAlpha=.08; ctx.fillRect(0,horizon-3,width,3); ctx.globalAlpha=1;
+    }
+    function drawEntity(o) {
+      // Keep queued coins behind the horizon invisible; fade objects in gradually.
+      if(o.z < 0) return;
+      const q=project(o.z,o.lane), s=q.scale;
+      const fade=Math.min(1,o.z/.18);
+      if(fade<1) ctx.globalAlpha=fade;
+      if(o.type==='coin') {
+        const r=10*s;
+        const cy=q.y-r*2; ctx.save(); ctx.shadowColor='#ffc64d';ctx.shadowBlur=8*s;
+        const gold=ctx.createRadialGradient(q.x-r*.35,cy-r*.4,r*.08,q.x,cy,r);gold.addColorStop(0,'#fffbd2');gold.addColorStop(.28,'#ffe879');gold.addColorStop(.72,'#f6a72f');gold.addColorStop(1,'#9d4816');
+        ctx.fillStyle=gold;ctx.beginPath();ctx.arc(q.x,cy,r,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;
+        ctx.strokeStyle='#fff0a9';ctx.lineWidth=Math.max(1,s);ctx.stroke();ctx.beginPath();ctx.arc(q.x,cy,r*.58,0,Math.PI*2);ctx.stroke();
+        ctx.fillStyle='#fff4b8';ctx.globalAlpha=.75;ctx.beginPath();ctx.ellipse(q.x-r*.25,cy-r*.36,r*.2,r*.1,-.55,0,Math.PI*2);ctx.fill();ctx.restore();
+      } else {
+        const w=42*s, h=(o.kind==='overhead'?19:31)*s, y=q.y-h;
+        const color=o.kind==='block'?'#dc5269':o.kind==='barrier'?'#ffb545':'#42dbe3';
+        ctx.shadowColor=color;ctx.shadowBlur=12*s;
+        const metal=ctx.createLinearGradient(q.x-w/2,y,q.x+w/2,y+h); metal.addColorStop(0,'#ffffff55');metal.addColorStop(.22,color);metal.addColorStop(.72,color);metal.addColorStop(1,'#101827');
+        roundRect(q.x-w/2,y,w,h,5*s,metal,'#ffffffaa');
+        ctx.fillStyle='#ffffff55';ctx.fillRect(q.x-w*.38,y+h*.12,w*.76,1.5*s);
+        ctx.shadowBlur=0;
+        ctx.fillStyle='#121a2b';
+        if(o.kind==='block') { ctx.fillRect(q.x-w*.34,y+h*.22,w*.68,h*.12); ctx.fillRect(q.x-w*.34,y+h*.52,w*.68,h*.12); }
+        else { ctx.fillRect(q.x-w*.38,y+h*.65,w*.76,h*.16); }
+      }
+      ctx.globalAlpha=1;
+    }
+    function drawRunner(now) {
+      const p=project(.86,lane), duck=actionKind==='slide' && now<actionUntil, jump=actionKind==='jump' && now<actionUntil;
+      const bob=state==='running'?Math.sin(elapsed*17)*3:0, scale=Math.max(.65,Math.min(1.1,width/370));
+      const x=p.x,y=height*.78+bob-(jump?33*Math.sin(Math.PI*(1-(actionUntil-now)/620)):0);
+      ctx.save(); ctx.translate(x,y); ctx.scale(scale,scale);
+      ctx.shadowColor='#35ffdd';ctx.shadowBlur=18;
+      if(duck) {
+        roundRect(-19,-23,38,22,10,'#21d9cf','#d5ffff');
+        ctx.fillStyle='#f8c28b';ctx.beginPath();ctx.arc(15,-19,9,0,Math.PI*2);ctx.fill();
+      } else {
+        // Original geometric runner figure (no extracted game character art)
+        ctx.strokeStyle='#7bffdc';ctx.lineWidth=6;ctx.lineCap='round';
+        ctx.beginPath();ctx.moveTo(-7,17);ctx.lineTo(-12,34);ctx.moveTo(7,17);ctx.lineTo(12,34);ctx.stroke();
+        const jacket=ctx.createLinearGradient(-15,-9,15,22);jacket.addColorStop(0,'#71fff0');jacket.addColorStop(.35,'#19c9c9');jacket.addColorStop(1,'#08788f');
+        roundRect(-15,-9,30,31,10,jacket,'#e1ffff');
+        ctx.strokeStyle='#eaffff99';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(0,-5);ctx.lineTo(0,17);ctx.stroke();
+        roundRect(-10,5,7,7,2,'#ffcc55','#fff0a0');
+        ctx.fillStyle='#ffd0a2';ctx.beginPath();ctx.arc(0,-21,12,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle='#202338';ctx.beginPath();ctx.arc(0,-25,12,Math.PI,Math.PI*2);ctx.fill();ctx.fillRect(-11,-26,22,6);
+      }
+      ctx.restore();
+    }
+    function update(dt, now) {
+      if(state!=='running') return;
+      elapsed+=dt; distance+=dt*(21+speed*35); $('score').textContent=`${Math.floor(distance)} м`;
+      speed=Math.min(.62,speed+dt*.006); spawnIn-=dt;
+      if(spawnIn<=0){addPattern();spawnIn=Math.max(.48,1.05-Math.min(.55,distance/1800))+Math.random()*.25;}
+      const duck=actionKind==='slide' && now<actionUntil, jump=actionKind==='jump' && now<actionUntil;
+      for(let i=entities.length-1;i>=0;i--) {
+        const o=entities[i]; o.z+=dt*speed;
+        if(o.z>.82 && o.z<.99 && o.lane===lane) {
+          if(o.type==='coin'){runCoins++;entities.splice(i,1);continue;}
+          const avoided=(o.kind==='overhead'&&duck)||(o.kind!=='overhead'&&jump);
+          if(!avoided){finishRun();return;}
+        }
+        if(o.z>1.18) entities.splice(i,1);
+      }
+    }
+    function frame(now) {
+      const dt=Math.min(.04,(now-last)/1000||0); last=now;
+      ctx.save(); if(shake>0){ctx.translate((Math.random()-.5)*shake,(Math.random()-.5)*shake);shake=Math.max(0,shake-dt*32);}
+      drawWorld(dt);
+      entities.sort((a,b)=>a.z-b.z).forEach(drawEntity);
+      drawRunner(now);
+      ctx.restore(); update(dt,now);
+      requestAnimationFrame(frame);
+    }
+    $('score').textContent='0 м';
+    requestAnimationFrame((t)=>{last=t;requestAnimationFrame(frame);});
+  })();
+  </script>
+</body>
+</html>
